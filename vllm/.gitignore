@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.egg-info/
+build/
+dist/
+results/
+.setup.lock
+# Keep the plugin's correctness tests despite the repository-wide tests rule.
+!tests/
+!tests/test_codec.py
+!tests/test_compression.py
