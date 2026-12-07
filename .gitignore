@@ -226,6 +226,32 @@ __marimo__/
 /attempt/.venv*/
 *.partial
 
-tests/
 datasets/
-examples/
+
+# Local copies of external repositories
+/Automodel/
+/LLM-based-Data-Compression/
+
+# Generated experiment inputs, outputs, and visualizations
+/baseline/inputs/
+/baseline/logs/
+/baseline/results/
+/baseline/RESULTS.md
+/experiments/inputs/
+/figures/
+/VLLM_Qwen3_4B_AR_Compression_Agent_Tasks (1).md
+
+# Model weights, datasets, and common training outputs
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+*.parquet
+*.arrow
+*.tfrecord
+*.tfrecords
+wandb/
+lightning_logs/
+runs/
+tensorboard/
+events.out.tfevents.*
