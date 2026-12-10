@@ -32,7 +32,7 @@ class HyperConfig:
         if not math.isfinite(self.alpha) or self.alpha <= 0:
             raise ValueError('alpha must be finite and positive')
         if self.architecture not in ('mlp', 'mlp_s', 'mlp_m', 'mlp_l',
-                                     'residual_mlp', 'attention', 'perceiver'):
+                                     'residual_mlp', 'attention', 'perceiver', 'four_block'):
             raise ValueError('Unsupported hypernetwork architecture')
         if self.projection not in ('none', 'linear', 'truncate_l2'):
             raise ValueError('Unsupported context projection')
@@ -109,88 +109,94 @@ def capture_pre_layer_states(model, spec, input_ids, **forward_kwargs):
         raise ValueError('Frozen backbone did not execute every adapted layer')
     return [states[index] for index in sorted(states)]
 
+def build_hypernetwork(config, spec, shared_encoders=False):
+    if config.architecture == 'four_block':
+        return FourBlockHyperNetwork(config, spec, shared_encoders=shared_encoders)
+    if config.architecture in ('mlp_s', 'mlp_m', 'mlp_l'):
+        return GranularMLPHyperNetwork(config, spec)
+    return HyperNetwork(config, spec)
 
-class PerceiverCrossAttention(nn.Module):
-    def __init__(self, input_dim, hidden_dim):
+
+class FourBlockResidual(nn.Module):
+    def __init__(self):
         super().__init__()
-        self.key = nn.Linear(input_dim, hidden_dim)
-        self.value = nn.Linear(input_dim, hidden_dim)
-        self.query = nn.Linear(hidden_dim, hidden_dim)
-        self.output = nn.Linear(hidden_dim, hidden_dim)
-        self.scale = math.sqrt(hidden_dim)
+        self.mlp = nn.Sequential(nn.LayerNorm(512), nn.Linear(512, 1024), nn.SiLU(),
+                                 nn.Dropout(0.05), nn.Linear(1024, 512), nn.SiLU(), nn.Dropout(0.05))
 
-    def forward(self, latent, state):
-        key = self.key(state)
-        value = self.value(state)
-        scores = self.query(latent) @ key.T / self.scale
-        return self.output(torch.softmax(scores, dim=-1) @ value)
+    def forward(self, value):
+        return value + self.mlp(value)
 
 
-class PerceiverHyperNetwork(nn.Module):
-    """Cross-attend rank-sized queries to each frozen pre-layer token sequence."""
-    def __init__(self, config, spec):
+class FourBlockHyperNetwork(nn.Module):
+    """Document and identity conditioned LoRA factor generator."""
+
+    def __init__(self, config, spec, shared_encoders=False):
         super().__init__()
-        if config.architecture != 'perceiver' or config.projection != 'none':
-            raise ValueError('Perceiver requires token states and no vector projection')
-        self.config, self.spec = config, spec
+        if config.embedding_dim != 512:
+            raise ValueError('four_block requires a 512-dimensional context')
         if not spec or len({s['name'] for s in spec}) != len(spec):
             raise ValueError('Expected unique target module names')
+        self.config, self.spec = config, spec
+        self.context_dim = 512
         self.module_names = sorted({s['module'] for s in spec})
         layers = sorted({s['layer'] for s in spec})
         if layers != list(range(len(layers))) or len(spec) != len(layers) * len(self.module_names):
-            raise ValueError('Expected contiguous adapted layers')
-        self.num_layers = len(layers)
-        self.context_dim = self.num_layers * config.rank * config.hidden_dim
-        self.queries = nn.Parameter(torch.randn(config.rank, config.hidden_dim) * 0.02)
-        self.blocks = nn.ModuleList(PerceiverCrossAttention(config.embedding_dim, config.hidden_dim)
-                                    for _ in range(config.depth))
-        self.heads_a = nn.ModuleList()
-        self.heads_b = nn.ModuleList()
-        for item in spec:
-            self.heads_a.append(nn.Linear(config.hidden_dim, item['in_features']))
-            head_b = nn.Linear(config.hidden_dim, item['out_features'])
-            nn.init.zeros_(head_b.weight)
-            nn.init.zeros_(head_b.bias)
-            self.heads_b.append(head_b)
+            raise ValueError('Expected every target module in each contiguous layer')
+        self.context_projection = (nn.Linear(config.native_embedding_dim, config.embedding_dim)
+                                   if config.projection == 'linear' else None)
+        if not shared_encoders:
+            self.document_encoder = nn.Sequential(nn.Linear(512, 512), nn.LayerNorm(512))
+            self.model_encoder = nn.Sequential(nn.Embedding(2, 32), nn.LayerNorm(32))
+            self.layer_encoder = nn.Sequential(nn.Embedding(len(layers), 32), nn.LayerNorm(32))
+            self.module_encoder = nn.Sequential(nn.Embedding(len(self.module_names), 32), nn.LayerNorm(32))
+        self.mixer = nn.Sequential(nn.LayerNorm(608), nn.Linear(608, 1024), nn.SiLU(),
+                                   nn.Dropout(0.05), nn.Linear(1024, 512), nn.SiLU(), nn.Dropout(0.05))
+        self.mlp1, self.mlp2, self.mlp3 = (FourBlockResidual() for _ in range(3))
+        self.output_heads = nn.ModuleDict()
+        for name in self.module_names:
+            shapes = {(s['in_features'], s['out_features']) for s in spec if s['module'] == name}
+            if len(shapes) != 1:
+                raise ValueError('Projection shapes must be uniform across layers')
+            din, dout = shapes.pop()
+            head = nn.Linear(512, config.rank * (din + dout))
+            nn.init.normal_(head.weight, std=0.001)
+            nn.init.zeros_(head.bias)
+            with torch.no_grad():
+                head.weight[config.rank * din:].zero_()
+            self.output_heads[name] = head
 
-    def encode_hidden_states(self, states):
-        if len(states) != self.num_layers:
-            raise ValueError('Expected one token activation sequence per layer')
-        latents = []
-        for state in states:
-            if (state.ndim != 2 or state.shape[0] < 1 or
-                    state.shape[1] != self.config.embedding_dim or not torch.isfinite(state).all()):
-                raise ValueError('Invalid pre-layer token activations')
-            latent = self.queries
-            for block in self.blocks:
-                latent = block(latent, state.float())
-            latents.append(latent)
-        return torch.stack(latents).reshape(-1)
+    def project_embedding(self, embedding):
+        return HyperNetwork.project_embedding(self, embedding)
 
-    def forward(self, context):
-        if isinstance(context, (list, tuple)):
-            context = self.encode_hidden_states(context)
-        if context.shape != (self.context_dim,) or not torch.isfinite(context).all():
-            raise ValueError('Expected one finite Perceiver latent context')
-        latents = context.reshape(self.num_layers, self.config.rank, self.config.hidden_dim)
+    def forward(self, embedding, model_id='3b', encoders=None):
+        if embedding.shape != (512,) or not torch.isfinite(embedding).all():
+            raise ValueError('Expected one finite document embedding of dimension 512')
+        if model_id not in ('3b', '8b'):
+            raise ValueError(f'Unknown model identity: {model_id!r}')
+        if encoders is None and not hasattr(self, 'document_encoder'):
+            raise ValueError('Shared encoders are required')
+        encoders = self if encoders is None else encoders
+        document = encoders.document_encoder(embedding)
         result = {}
-        for index, item in enumerate(self.spec):
-            hidden = latents[item['layer']]
-            a = self.heads_a[index](hidden)
-            b = self.heads_b[index](hidden).T.contiguous()
-            result[item['name']] = (a, b)
+        for index, name in enumerate(self.module_names):
+            specs = [s for s in self.spec if s['module'] == name]
+            layer_ids = torch.tensor([s['layer'] for s in specs], device=embedding.device)
+            module_index = encoders.module_names.index(name) if hasattr(encoders, 'module_names') else index
+            module_ids = torch.full_like(layer_ids, module_index)
+            model_ids = torch.full_like(layer_ids, ('3b', '8b').index(model_id))
+            model_features = (encoders.encode_model(model_ids) if hasattr(encoders, 'encode_model')
+                              else encoders.model_encoder(model_ids))
+            inputs = torch.cat((document.expand(len(specs), -1), model_features,
+                                encoders.layer_encoder(layer_ids), encoders.module_encoder(module_ids)), dim=-1)
+            hidden = self.mlp3(self.mlp2(self.mlp1(self.mixer(inputs))))
+            for row, spec in zip(self.output_heads[name](hidden), specs):
+                split = self.config.rank * spec['in_features']
+                result[spec['name']] = (row[:split].reshape(self.config.rank, spec['in_features']),
+                                       row[split:].reshape(spec['out_features'], self.config.rank))
         return result
 
     def configuration(self):
         return {'config': asdict(self.config), 'targets': self.spec}
-
-
-def build_hypernetwork(config, spec):
-    if config.architecture == 'perceiver':
-        return PerceiverHyperNetwork(config, spec)
-    if config.architecture in ('mlp_s', 'mlp_m', 'mlp_l'):
-        return GranularMLPHyperNetwork(config, spec)
-    return HyperNetwork(config, spec)
 
 
 class HyperNetwork(nn.Module):
